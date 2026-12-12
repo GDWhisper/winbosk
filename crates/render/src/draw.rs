@@ -35,7 +35,7 @@ use winbosk_shell::icons::IconData;
 use crate::overlay::{ConsoleZone, RectF};
 use crate::scene::{
     ListColumns, Scene, SceneConsole, SceneEdit, SceneFence, SceneFenceDetail, SceneFenceRow,
-    SceneIconDrag, SceneReserved, SceneRuleEditor, SceneSettingsPage,
+    SceneIcon, SceneIconDrag, SceneReserved, SceneRuleEditor, SceneSettingsPage,
 };
 use crate::theme::{detail_style, TextStyle, Theme, GRID_CAPTION_H_MULT};
 
@@ -2777,15 +2777,7 @@ fn draw_fence_inner(
         }
         None => fence.content_top,
     };
-    // 内容区裁剪：上下边界严格固定在内容可视区（row_top .. row_top + scroll_view），
-    // 绝不绑定动态动画变量（避免悬停补间导致裁剪框每帧剧烈伸缩抖动）。
-    // 左右留出固定 4px 冗余容纳图标微光与圆角高亮。
-    let clip = D2D_RECT_F {
-        left: fence.content_left - 4.0,
-        top: row_top,
-        right: fence.x + fence.width - theme.fence_padding + 4.0,
-        bottom: row_top + fence.scroll_view,
-    };
+    let clip = fence_content_clip(theme, fence, row_top);
     unsafe { target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
 
     // 悬停高亮：画在对应图标底下（含列表行）。
@@ -2874,132 +2866,17 @@ fn draw_fence_inner(
         }
     }
 
+    // 先绘制所有非悬停图标
     for (ii, icon) in fence.icons.iter().enumerate() {
-        // 正被拖走的图标跳过原位绘制：它在光标处的幽灵由场景级
-        // `draw_icon_drag` 统一绘制（本栅栏的内容裁剪区之外，能跨越栅栏边界）。
-        if fence.drag_hidden == Some(ii) {
+        if Some(ii) == fence.hover_icon {
             continue;
         }
-        // 悬停放大：以图标中心放大（scale 由 App 层补间填值），并垫一层柔光
-        let grow = (icon.size * (icon.scale - 1.0) * 0.5).max(0.0);
-        let dest = D2D_RECT_F {
-            left: icon.x - grow,
-            top: icon.y - grow,
-            right: icon.x + icon.size + grow,
-            bottom: icon.y + icon.size + grow,
-        };
-        if let Some(bmp) = icons.get(icon.bitmap_id) {
-            // 柔光只垫在真正悬停的图标上（相邻放大图标不发光，避免「全部被高亮」）
-            if grow > 0.5 && Some(ii) == fence.hover_icon {
-                let glow = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: dest.left - 6.0,
-                        top: dest.top - 6.0,
-                        right: dest.right + 6.0,
-                        bottom: dest.bottom + 6.0,
-                    },
-                    radiusX: 10.0,
-                    radiusY: 10.0,
-                };
-                let glow_b = unsafe {
-                    target.CreateSolidColorBrush(
-                        &color([1.0, 1.0, 1.0, (0.10 * (grow / 2.0)).min(0.25)]),
-                        None,
-                    )?
-                };
-                unsafe { target.FillRoundedRectangle(&glow, &glow_b) };
-            }
-            unsafe {
-                target.DrawBitmap(
-                    bmp,
-                    Some(&dest),
-                    (icon.scale - 1.0).mul_add(0.5, 1.0).min(1.0),
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
-            }
-        }
-        if icon.label.is_empty() {
-            continue;
-        }
-        match fence.layout {
-            // 侧边栏无内联标签：悬停提示由 App 层算好矩形，在裁剪区之外绘制
-            //（见 draw_fence_inner 末尾的 tooltip_rect 绘制）。
-            FenceLayout::Sidebar => {}
-            FenceLayout::Grid => {
-                // 标签框 = **整格**，图标在格内居中（见 `app::scene::grid_icons`），故整格
-                // 天然以图标中心对称：绘制时按整格居中（`formats.caption`）即「居中于图标
-                // 正下方」。格宽由 App 层按「图标+间距，保底 1.5×图标宽」算好。
-                // 不要退回 `icon.x - 2 .. icon.x + cell_w - 2`：那是以格左缘为基准的左对齐
-                // 写法，短名会整体贴在格左缘、看起来没居中（用户实测反馈的正是这一点）。
-                // 两行排布、第二行放不下补省略号（见 draw_caption）。
-                // 与 `editing.rs::item_label_rect` 的就地重命名框同源，改这里要同步改它。
-                let lr = grid_caption_rect(
-                    icon.x,
-                    icon.size,
-                    fence.grid_cell_w,
-                    icon.y + icon.size + theme.icon_caption_gap,
-                    theme.label.size * GRID_CAPTION_H_MULT,
-                );
-                draw_caption(target, &icon.label, &formats.caption, lr, &brushes.label);
-            }
-            FenceLayout::List => {
-                // 列表：名称在图标右侧；类型/修改日期/大小按列对齐。
-                let label_h = theme.label.size * 1.6;
-                let ty = icon.y + (icon.size - label_h) / 2.0;
-                let name_lr = D2D_RECT_F {
-                    left: icon.x + icon.size + theme.list_label_gap,
-                    top: ty,
-                    right: fence
-                        .list_cols
-                        .map(|c| c.type_x - theme.list_label_gap)
-                        .unwrap_or(fence.x + fence.width - theme.fence_padding),
-                    bottom: ty + label_h,
-                };
-                // 名称列：中段省略 + 保住扩展名（其余列仍走尾部省略号）
-                draw_name_text(target, &icon.label, &formats.label, name_lr, &brushes.label);
-                if let Some(cols) = fence.list_cols {
-                    let type_lr = D2D_RECT_F {
-                        left: cols.type_x,
-                        top: ty,
-                        right: cols.modified_x - theme.list_label_gap,
-                        bottom: ty + label_h,
-                    };
-                    draw_text(
-                        target,
-                        &icon.col_type,
-                        &formats.label,
-                        type_lr,
-                        &brushes.label,
-                    );
-                    let mod_lr = D2D_RECT_F {
-                        left: cols.modified_x,
-                        top: ty,
-                        right: cols.size_x - theme.list_label_gap,
-                        bottom: ty + label_h,
-                    };
-                    draw_text(
-                        target,
-                        &icon.col_modified,
-                        &formats.label,
-                        mod_lr,
-                        &brushes.label,
-                    );
-                    let size_lr = D2D_RECT_F {
-                        left: cols.size_x,
-                        top: ty,
-                        right: fence.x + fence.width - theme.fence_padding,
-                        bottom: ty + label_h,
-                    };
-                    draw_text(
-                        target,
-                        &icon.col_size,
-                        &formats.label,
-                        size_lr,
-                        &brushes.label,
-                    );
-                }
-            }
+        draw_fence_icon(target, theme, fence, ii, icon, icons, formats, brushes)?;
+    }
+    // 最后绘制悬停图标（置顶，避免同层后续图标压盖悬停图标的放大位图与光晕）
+    if let Some(hi) = fence.hover_icon {
+        if let Some(icon) = fence.icons.get(hi) {
+            draw_fence_icon(target, theme, fence, hi, icon, icons, formats, brushes)?;
         }
     }
 
@@ -3103,6 +2980,194 @@ fn draw_fence_inner(
     // 滚动条指示条：内容超出可视区时在右缘画细条（滚轮滚动，不拖拽）。
     if fence.scroll_max > 0.0 {
         draw_scrollbar(target, theme, fence, row_top);
+    }
+    Ok(())
+}
+
+/// 栅栏内容可视区裁剪矩形（物理像素）。
+///
+/// 为 hover 放大（1.3~1.5x）、柔光（6px）与背景高亮（4px）留出充分溢出空间
+/// （`HOVER_OVERFLOW = 18px`），同时严格保证：
+/// 1. 顶部绝不遮挡标题文字与折叠按钮（保持在 header 底部以下）；无标题/侧边栏则限顶边框内侧；
+/// 2. 底部绝不超出栅栏底边框内侧；
+/// 3. 左右紧贴栅栏左右边框内侧（侧边栏图标放大后横向占位可达边框边缘，不再被内边距截断）。
+pub(crate) fn fence_content_clip(theme: &Theme, fence: &SceneFence, row_top: f32) -> D2D_RECT_F {
+    const HOVER_OVERFLOW: f32 = 18.0;
+
+    let min_top = match fence.layout {
+        FenceLayout::Sidebar => fence.y + fence.border_width,
+        FenceLayout::List => {
+            // 列表布局：列头在 row_top 之前绘制，图标不得向列头内溢出
+            row_top
+        }
+        FenceLayout::Grid => {
+            if fence.title.is_empty() && fence.collapse_btn.is_none() {
+                fence.y + fence.border_width
+            } else {
+                // 标题文字与折叠按钮底部（保留 2px 间隙，绝不遮挡文字与按钮）
+                let title_h = theme.title.size * 1.6;
+                let title_bottom = fence.y + theme.fence_padding + title_h;
+                let btn_bottom = fence
+                    .collapse_btn
+                    .map(|b| b.y + b.h)
+                    .unwrap_or(title_bottom);
+                title_bottom.max(btn_bottom) + 2.0
+            }
+        }
+    };
+
+    let clip_top = (row_top - HOVER_OVERFLOW).max(min_top);
+    let clip_bottom = (row_top + fence.scroll_view + HOVER_OVERFLOW)
+        .min(fence.y + fence.height - fence.border_width)
+        .max(clip_top);
+    let clip_left = fence.x + fence.border_width;
+    let clip_right = (fence.x + fence.width - fence.border_width).max(clip_left);
+
+    D2D_RECT_F {
+        left: clip_left,
+        top: clip_top,
+        right: clip_right,
+        bottom: clip_bottom,
+    }
+}
+
+/// 绘制栅栏内单个图标（位图、悬停柔光、标签文本）。
+#[allow(clippy::too_many_arguments)]
+fn draw_fence_icon(
+    target: &ID2D1RenderTarget,
+    theme: &Theme,
+    fence: &SceneFence,
+    ii: usize,
+    icon: &SceneIcon,
+    icons: &IconStore,
+    formats: &TextFormats,
+    brushes: &Brushes,
+) -> Result<()> {
+    // 正被拖走的图标跳过原位绘制：它在光标处的幽灵由场景级
+    // `draw_icon_drag` 统一绘制（本栅栏的内容裁剪区之外，能跨越栅栏边界）。
+    if fence.drag_hidden == Some(ii) {
+        return Ok(());
+    }
+    // 悬停放大：以图标中心放大（scale 由 App 层补间填值），并垫一层柔光
+    let grow = (icon.size * (icon.scale - 1.0) * 0.5).max(0.0);
+    let dest = D2D_RECT_F {
+        left: icon.x - grow,
+        top: icon.y - grow,
+        right: icon.x + icon.size + grow,
+        bottom: icon.y + icon.size + grow,
+    };
+    if let Some(bmp) = icons.get(icon.bitmap_id) {
+        // 柔光只垫在真正悬停的图标上（相邻放大图标不发光，避免「全部被高亮」）
+        if grow > 0.5 && Some(ii) == fence.hover_icon {
+            let glow = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: dest.left - 6.0,
+                    top: dest.top - 6.0,
+                    right: dest.right + 6.0,
+                    bottom: dest.bottom + 6.0,
+                },
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            let glow_b = unsafe {
+                target.CreateSolidColorBrush(
+                    &color([1.0, 1.0, 1.0, (0.10_f32 * (grow / 2.0)).min(0.25)]),
+                    None,
+                )?
+            };
+            unsafe { target.FillRoundedRectangle(&glow, &glow_b) };
+        }
+        unsafe {
+            target.DrawBitmap(
+                bmp,
+                Some(&dest),
+                (icon.scale - 1.0).mul_add(0.5, 1.0).min(1.0),
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+    if icon.label.is_empty() {
+        return Ok(());
+    }
+    match fence.layout {
+        // 侧边栏无内联标签：悬停提示由 App 层算好矩形，在裁剪区之外绘制
+        //（见 draw_fence_inner 末尾的 tooltip_rect 绘制）。
+        FenceLayout::Sidebar => {}
+        FenceLayout::Grid => {
+            // 标签框 = **整格**，图标在格内居中（见 `app::scene::grid_icons`），故整格
+            // 天然以图标中心对称：绘制时按整格居中（`formats.caption`）即「居中于图标
+            // 正下方」。格宽由 App 层按「图标+间距，保底 1.5×图标宽」算好。
+            // 不要退回 `icon.x - 2 .. icon.x + cell_w - 2`：那是以格左缘为基准的左对齐
+            // 写法，短名会整体贴在格左缘、看起来没居中（用户实测反馈的正是这一点）。
+            // 两行排布、第二行放不下补省略号（见 draw_caption）。
+            // 与 `editing.rs::item_label_rect` 的就地重命名框同源，改这里要同步改它。
+            let lr = grid_caption_rect(
+                icon.x,
+                icon.size,
+                fence.grid_cell_w,
+                icon.y + icon.size + theme.icon_caption_gap,
+                theme.label.size * GRID_CAPTION_H_MULT,
+            );
+            draw_caption(target, &icon.label, &formats.caption, lr, &brushes.label);
+        }
+        FenceLayout::List => {
+            // 列表：名称在图标右侧；类型/修改日期/大小按列对齐。
+            let label_h = theme.label.size * 1.6;
+            let ty = icon.y + (icon.size - label_h) / 2.0;
+            let name_lr = D2D_RECT_F {
+                left: icon.x + icon.size + theme.list_label_gap,
+                top: ty,
+                right: fence
+                    .list_cols
+                    .map(|c| c.type_x - theme.list_label_gap)
+                    .unwrap_or(fence.x + fence.width - theme.fence_padding),
+                bottom: ty + label_h,
+            };
+            // 名称列：中段省略 + 保住扩展名（其余列仍走尾部省略号）
+            draw_name_text(target, &icon.label, &formats.label, name_lr, &brushes.label);
+            if let Some(cols) = fence.list_cols {
+                let type_lr = D2D_RECT_F {
+                    left: cols.type_x,
+                    top: ty,
+                    right: cols.modified_x - theme.list_label_gap,
+                    bottom: ty + label_h,
+                };
+                draw_text(
+                    target,
+                    &icon.col_type,
+                    &formats.label,
+                    type_lr,
+                    &brushes.label,
+                );
+                let mod_lr = D2D_RECT_F {
+                    left: cols.modified_x,
+                    top: ty,
+                    right: cols.size_x - theme.list_label_gap,
+                    bottom: ty + label_h,
+                };
+                draw_text(
+                    target,
+                    &icon.col_modified,
+                    &formats.label,
+                    mod_lr,
+                    &brushes.label,
+                );
+                let size_lr = D2D_RECT_F {
+                    left: cols.size_x,
+                    top: ty,
+                    right: fence.x + fence.width - theme.fence_padding,
+                    bottom: ty + label_h,
+                };
+                draw_text(
+                    target,
+                    &icon.col_size,
+                    &formats.label,
+                    size_lr,
+                    &brushes.label,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -4646,6 +4711,273 @@ mod tests {
         let ended = unsafe { target.EndDraw(None, None) };
         ended.expect("EndDraw 应成功（多行折行帧）");
         drawn.expect("折行重命名框必须绘制成功（逐视觉行 + 多行光标）");
+
+        unsafe {
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(mem_dc);
+        }
+    }
+
+    #[test]
+    fn fence_content_clip_sidebar_covers_expanded_icon_and_respects_borders() {
+        let theme = Theme::default();
+        let fence = SceneFence {
+            x: 100.0,
+            y: 200.0,
+            width: 84.0,
+            height: 300.0,
+            title: String::new(),
+            icons: vec![],
+            layout: FenceLayout::Sidebar,
+            list_cols: None,
+            grid_cell_w: 0.0,
+            scroll: 0.0,
+            scroll_max: 0.0,
+            scroll_view: 276.0,
+            content_top: 212.0,
+            content_left: 112.0,
+            hover_icon: None,
+            selected: vec![],
+            select_band: None,
+            border_width: 1.0,
+            border_color: [1.0, 1.0, 1.0, 0.42],
+            fill_color: None,
+            blur: false,
+            alpha: 1.0,
+            tooltip_rect: None,
+            drag_hidden: None,
+            collapsed: false,
+            collapse_btn: None,
+        };
+        let clip = fence_content_clip(&theme, &fence, 212.0);
+        assert_eq!(clip.left, 101.0, "左裁剪必须紧贴左边框内侧");
+        assert_eq!(clip.right, 183.0, "右裁剪必须紧贴右边框内侧");
+        assert_eq!(clip.top, 201.0, "侧边栏顶部裁剪必须紧贴顶边框内侧");
+        assert_eq!(clip.bottom, 499.0, "底部裁剪必须紧贴底边框内侧");
+
+        // 验证：图标居中 (x=118, size=48) 放大 1.5 倍 (grow=12) 时，
+        // 占位为 106..178，柔光为 100..184，完整处于左右裁剪及边框范围内
+        let icon_grown_left = 118.0 - 12.0;
+        let icon_grown_right = 118.0 + 48.0 + 12.0;
+        assert!(icon_grown_left >= clip.left, "放大后的图标左缘绝不能被裁切");
+        assert!(
+            icon_grown_right <= clip.right,
+            "放大后的图标右缘绝不能被裁切"
+        );
+    }
+
+    #[test]
+    fn fence_content_clip_grid_with_title_protects_header_and_allows_hover_overflow() {
+        let theme = Theme::default();
+        let title_h = theme.title.size * 1.6;
+        let title_bottom = 50.0 + theme.fence_padding + title_h;
+        let content_top = title_bottom + theme.title_padding_bottom + theme.fence_padding;
+        let fence = SceneFence {
+            x: 50.0,
+            y: 50.0,
+            width: 300.0,
+            height: 250.0,
+            title: "我的桌面栅栏".into(),
+            icons: vec![],
+            layout: FenceLayout::Grid,
+            list_cols: None,
+            grid_cell_w: 72.0,
+            scroll: 0.0,
+            scroll_max: 0.0,
+            scroll_view: 180.0,
+            content_top,
+            content_left: 62.0,
+            hover_icon: None,
+            selected: vec![],
+            select_band: None,
+            border_width: 2.0,
+            border_color: [1.0, 1.0, 1.0, 0.42],
+            fill_color: None,
+            blur: false,
+            alpha: 1.0,
+            tooltip_rect: None,
+            drag_hidden: None,
+            collapsed: false,
+            collapse_btn: None,
+        };
+        let clip = fence_content_clip(&theme, &fence, content_top);
+        assert_eq!(clip.left, 52.0);
+        assert_eq!(clip.right, 348.0);
+        assert!(
+            clip.top >= title_bottom + 2.0,
+            "裁剪区顶部绝不能侵入标题文字区域"
+        );
+        assert!(
+            clip.top < content_top,
+            "裁剪区顶部必须向上放宽留出 hover 溢出空间"
+        );
+        assert_eq!(clip.bottom, 298.0, "底部紧贴底边框内侧");
+    }
+
+    #[test]
+    fn fence_content_clip_list_never_covers_header() {
+        let theme = Theme::default();
+        let fence = SceneFence {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            title: "".into(),
+            icons: vec![],
+            layout: FenceLayout::List,
+            list_cols: None,
+            grid_cell_w: 0.0,
+            scroll: 0.0,
+            scroll_max: 0.0,
+            scroll_view: 150.0,
+            content_top: 20.0,
+            content_left: 10.0,
+            hover_icon: None,
+            selected: vec![],
+            select_band: None,
+            border_width: 1.0,
+            border_color: [1.0, 1.0, 1.0, 0.42],
+            fill_color: None,
+            blur: false,
+            alpha: 1.0,
+            tooltip_rect: None,
+            drag_hidden: None,
+            collapsed: false,
+            collapse_btn: None,
+        };
+        let row_top = 45.0; // content_top + cols.header_h
+        let clip = fence_content_clip(&theme, &fence, row_top);
+        assert_eq!(clip.top, row_top, "列表布局顶部裁剪严格位于列头之下");
+    }
+
+    #[test]
+    fn draw_scene_with_hovered_fence_icon_succeeds() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1CreateFactory, ID2D1Factory, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+            D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+        };
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, DWRITE_FACTORY_TYPE_ISOLATED,
+        };
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+        };
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok();
+        }
+
+        let theme = Theme::default();
+        const W: i32 = 600;
+        const H: i32 = 400;
+
+        let mem_dc = unsafe { CreateCompatibleDC(None) };
+        let mut bmi: BITMAPINFO = unsafe { core::mem::zeroed() };
+        bmi.bmiHeader.biSize = core::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = W;
+        bmi.bmiHeader.biHeight = -H;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+        let dib: HBITMAP =
+            unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .expect("DIB 应可创建");
+        let old = unsafe { SelectObject(mem_dc, HGDIOBJ(dib.0)) };
+
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .expect("D2D 工厂应可创建");
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let dc_target =
+            unsafe { factory.CreateDCRenderTarget(&props) }.expect("DC 渲染目标应可创建");
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: W,
+            bottom: H,
+        };
+        unsafe { dc_target.BindDC(mem_dc, &rect) }.expect("绑定 DC 应成功");
+
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED) }
+            .expect("DWrite 工厂应可创建");
+        let formats = TextFormats::new(&dwrite, &theme).expect("文本格式应可创建");
+
+        let mut scene = Scene::new(W as f32, H as f32);
+        // 添加包含悬停图标（放大 1.3 倍）的网格栅栏
+        let sf = SceneFence {
+            x: 20.0,
+            y: 20.0,
+            width: 260.0,
+            height: 200.0,
+            title: "悬停测试".into(),
+            icons: vec![
+                SceneIcon {
+                    label: "文件1.txt".into(),
+                    bitmap_id: 1,
+                    x: 35.0,
+                    y: 65.0,
+                    size: 48.0,
+                    col_type: "".into(),
+                    col_modified: "".into(),
+                    col_size: "".into(),
+                    scale: 1.3,
+                },
+                SceneIcon {
+                    label: "文件2.txt".into(),
+                    bitmap_id: 2,
+                    x: 105.0,
+                    y: 65.0,
+                    size: 48.0,
+                    col_type: "".into(),
+                    col_modified: "".into(),
+                    col_size: "".into(),
+                    scale: 1.0,
+                },
+            ],
+            layout: FenceLayout::Grid,
+            list_cols: None,
+            grid_cell_w: 72.0,
+            scroll: 0.0,
+            scroll_max: 0.0,
+            scroll_view: 130.0,
+            content_top: 65.0,
+            content_left: 32.0,
+            hover_icon: Some(0),
+            selected: vec![0],
+            select_band: None,
+            border_width: 1.0,
+            border_color: [1.0, 1.0, 1.0, 0.42],
+            fill_color: Some([0.1, 0.1, 0.1, 0.5]),
+            blur: false,
+            alpha: 1.0,
+            tooltip_rect: None,
+            drag_hidden: None,
+            collapsed: false,
+            collapse_btn: None,
+        };
+        scene.fences.push(sf);
+
+        let target: &ID2D1RenderTarget = &dc_target;
+        unsafe { target.BeginDraw() };
+        let drawn = draw_scene(target, &theme, &scene, &IconStore::new(), &formats);
+        let ended = unsafe { target.EndDraw(None, None) };
+        ended.expect("EndDraw 应成功");
+        drawn.expect("含悬停图标的栅栏场景必须绘制成功");
 
         unsafe {
             let _ = SelectObject(mem_dc, old);
