@@ -39,7 +39,9 @@
 //! **转储的边界**：停摆转储只保留 dataDir 下 `dumps/` 里最近 3 份（防反复卡死撑爆盘），
 //! 单份大小取决于进程内存（本进程数十 MB 级）。转储只在**首次报告**抓取一次（进程
 //! 已停摆 ≥30s 足够代表故障现场，持续停摆后续抓取只浪费磁盘）；每次停摆（经过恢复）
-//! 都是一次新的首次报告，允许再抓一份。`MiniDumpWriteDump` 的导入是静态链接
+//! 都是一次新的首次报告，允许再抓一份。抓取写入走 `.tmp` 临时名、成功后才
+//! `rename` 成正式文件，半成品不冒充正式转储；`.tmp` 残留同样有界（下次抓取先清、
+//! 本次失败即删，见 [`write_hang_dump_to`]）。`MiniDumpWriteDump` 的导入是静态链接
 //! （`dbghelp.dll` 随进程一起被加载器映射），但它在首次调用时会**动态加载
 //! `dbgcore.dll`**——在 `spawn` 阶段预加载后者（见 [`preload_dump_deps`]），避免抓取
 //! 时才走加载器锁（正是 plan 12/13 记录过的收尾停滞点）。
@@ -223,13 +225,15 @@ fn rearm(timer: HANDLE) -> bool {
 /// 停摆判定——否则冷启动偶发的慢初始化会误报。
 ///
 /// `dump_dir` 是停摆转储的落点（`<data_dir>/dumps`）：spawn 时一并建目录并预热
-/// 转储依赖（见 [`preload_dump_deps`]）。建目录失败只影响转储、不影响看门狗
-/// 本身（日志照常落）——`dumps/` 不可写时 [`write_hang_dump`] 直接跳过。
+/// 转储依赖（见 [`preload_dump_deps`]），并清理上次运行遗留的 `.tmp` 半成品
+/// （见 [`prune_stale_tmps`]），保证 `dumps/` 从启动起就是有界的。建目录失败只影响
+/// 转储、不影响看门狗本身（日志照常落）——`dumps/` 不可写时 [`write_hang_dump`] 直接跳过。
 pub(crate) fn spawn(dump_dir: &std::path::Path) {
     START_MS.store(now_mono_ms(), Ordering::Relaxed);
     // 转储目录在建线程前就绪：看门狗线程之后只读它拼路径。建目录失败不在这里
     // 报警（会和真正的启动错误混在一起）；抓取时写不进去会在 error 日志里点名。
     let _ = std::fs::create_dir_all(dump_dir);
+    prune_stale_tmps(dump_dir);
     preload_dump_deps();
     let _ = DUMP_DIR.set(dump_dir.to_path_buf());
     let Some(timer) = create_timer() else {
@@ -409,8 +413,9 @@ fn hang_dump_type() -> windows::Win32::System::Diagnostics::Debug::MINIDUMP_TYPE
 /// 只在看门狗线程的**首次报告**里调用（见 `watch()`，经 [`DUMP_DIR`] 取默认目录；
 /// 测试直接传临时目录，不碰全局 [`DUMP_DIR`]）。写入走 `.tmp` 临时名，成功后才
 /// `rename` 成正式 `hang-*.dmp`——写入途中被强杀的半成品不会冒充正式转储、
-/// 也不会占着保留名额（审查 #6，`.tmp` 残留由下次抓取覆盖清理）。所有失败只落
-/// 日志、绝不让看门狗线程退出：转储写不出不该连带丢掉后面的「停摆持续多久」报告。
+/// 也不会占着保留名额；`.tmp` 残留一并有界（抓取先清、失败即删，见正文与
+/// [`prune_stale_tmps`]）。所有失败只落日志、绝不让看门狗线程退出：转储写不出
+/// 不该连带丢掉后面的「停摆持续多久」报告。
 ///
 /// `dir` 不可建/不可写时静默跳过（日志已说明停摆事实，取证降级为日志）。
 fn write_hang_dump(stalled_ms: u64) {
@@ -424,6 +429,9 @@ fn write_hang_dump(stalled_ms: u64) {
 /// [`write_hang_dump`] 的可测正文：目录显式传入，测试不碰全局 [`DUMP_DIR`]。
 fn write_hang_dump_to(dir: &std::path::Path, stalled_ms: u64) {
     let _ = std::fs::create_dir_all(dir);
+    // 先清上次运行遗留的 .tmp 半成品（强杀在 rename 前留下来的）：新写之前把它们
+    // 全数删掉——单实例互斥保证没有别的本进程实例正在写，不会误伤在写的转储。
+    prune_stale_tmps(dir);
     let pid = unsafe { GetCurrentProcessId() };
     // 同秒内反复停摆靠 pid+停摆毫秒数避免撞名；真撞名时 create_new 失败走日志下次再来。
     let stamp = std::time::SystemTime::now()
@@ -482,6 +490,31 @@ fn write_hang_dump_to(dir: &std::path::Path, stalled_ms: u64) {
             // 半成品不留：写失败的转储对取证无价值，还占着最近一份的保留名额。
             let _ = std::fs::remove_file(&tmp_path);
             tracing::error!(dump = %final_path.display(), "停摆转储写入失败: {e}");
+        }
+    }
+}
+
+/// 清理 `dumps/` 里遗留的 `.tmp` 半成品（写入途中被强杀、在 `rename` 成正式
+/// `hang-*.dmp` 之前留下来的碎片）。`.tmp` 没有取证价值、又占字节：不删就会无声积压，
+/// 所以它和正式转储一样必须有界。调用点只有两处且都安全：
+/// - [`spawn`]（启动期）：上一个进程已死，遗留 `.tmp` 必是死碎片；
+/// - [`write_hang_dump_to`] 开头（新抓取前）：单实例互斥保证没有别的本进程实例
+///   正在写，本次自己的 `.tmp` 还在清扫之后才创建，不会误删。
+///
+/// 只认本模块写出的临时名（`hang-*.dmp.tmp`），手放的其它文件不动。删除失败忽略
+/// （下次启动/抓取再试），目录不可读时直接返回。
+fn prune_stale_tmps(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let is_tmp = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("hang-") && n.ends_with(".dmp.tmp"));
+        if is_tmp {
+            let _ = std::fs::remove_file(&p);
         }
     }
 }
@@ -597,9 +630,12 @@ mod tests {
     /// 验证 MiniDumpWriteDump 在当前构建里可用。写到临时目录并校验 MDMP 魔数
     /// （转储文件首 4 字节），验完删除全目录。走 `write_hang_dump_to` 显式目录，
     /// 不碰全局 `DUMP_DIR`（避免 OnceLock 污染其它测试）。
+    /// 目录名带测试专属后缀：测试默认并行跑，绝不能与别的转储测试共用同一目录
+    /// （曾因只用 pid 命名、两个 `write_hang_dump_to` 测试互删对方文件而偶发失败）。
     #[test]
     fn write_hang_dump_writes_valid_minidump() {
-        let dir = std::env::temp_dir().join(format!("winbosk-dump-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("winbosk-dump-test-{}-valid", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dump dir");
 
@@ -623,7 +659,8 @@ mod tests {
     /// 保留策略：超过上限时删最旧的，只留最近 `keep` 份；非 `hang-*.dmp` 文件不动。
     #[test]
     fn prune_dumps_keeps_newest_only() {
-        let dir = std::env::temp_dir().join(format!("winbosk-prune-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("winbosk-prune-test-{}-dumps", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create prune dir");
         for name in [
@@ -651,6 +688,70 @@ mod tests {
                 "hang-5-pid1-30000ms.dmp".to_string(),
                 "other.txt".to_string(),
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.tmp` 半成品清理：只删 `hang-*.dmp.tmp`，正式转储与其它文件不动。
+    #[test]
+    fn prune_stale_tmps_removes_only_hang_tmps() {
+        let dir =
+            std::env::temp_dir().join(format!("winbosk-tmp-test-{}-prune", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create tmp test dir");
+        for name in [
+            "hang-1-pid1-30000ms.dmp.tmp",
+            "hang-2-pid1-30000ms.dmp.tmp",
+            "hang-1-pid1-30000ms.dmp",
+            "other.txt",
+        ] {
+            std::fs::write(dir.join(name), b"x").expect("seed file");
+        }
+        prune_stale_tmps(&dir);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read tmp test dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "hang-1-pid1-30000ms.dmp".to_string(),
+                "other.txt".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 抓取前先清旧 `.tmp`：预置的遗留半成品在 `write_hang_dump_to` 后必须消失，
+    /// 且本次正式转储正常落盘。不断言目录总数（测试并行时同目录还可能有迟到的
+    /// 其它清理动作），只断言「遗留 `.tmp` 已消失 + 本次转储存在」这一对语义。
+    /// 目录名带测试专属后缀，绝不与其它用例共用目录（并行互删曾致偶发失败）。
+    #[test]
+    fn write_hang_dump_clears_stale_tmps_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "winbosk-dump-tmp-test-{}-clears",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dump tmp dir");
+        std::fs::write(dir.join("hang-1-pid1-30000ms.dmp.tmp"), b"stale").expect("seed stale tmp");
+
+        write_hang_dump_to(&dir, 30_000);
+
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dump tmp dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "hang-1-pid1-30000ms.dmp.tmp"),
+            "stale .tmp survived write: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with(".dmp")),
+            "expected the new dump to exist: {names:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
