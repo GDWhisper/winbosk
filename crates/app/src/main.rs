@@ -1025,9 +1025,22 @@ fn run(data_dir: &std::path::Path) -> winbosk_core::Result<()> {
         tracing::info!(ms, "WINBOSK_AUTOSTOP_MS 已设置，到点自动退出");
     }
 
-    // 8) 主线程看门狗：进消息循环前武装（停摆自证，见 `watchdog` 模块）。刻意放在
-    //    启动重活之后——启动期不计入停摆判定，否则冷启动的慢初始化会误报。
-    watchdog::spawn();
+    // 8) 主线程看门狗：进消息循环前武装（停摆自证 + 首次停摆自动抓转储，见 `watchdog`
+    //    模块）。刻意放在启动重活之后——启动期不计入停摆判定，否则冷启动的慢初始化会误报。
+    watchdog::spawn(&data_dir.join("dumps"));
+
+    // 自动化验证钩子：设置 WINBOSK_SELFSTALL_MS 后在主线程同步 sleep 该毫秒数，
+    // 让看门狗停摆路径（error 日志 + 首次报告自动抓转储）可端到端复现，无需手工卡机。
+    // 默认不设置 = 零行为。与 WINBOSK_STALL_MS 配对：把阈值压到 1~2s，先于 sleep 触发。
+    if let Some(ms) = std::env::var("WINBOSK_SELFSTALL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 500)
+    {
+        tracing::warn!(ms, "自动化验证：即将人为停摆主线程（WINBOSK_SELFSTALL_MS）");
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        tracing::warn!(ms, "自动化验证：人为停摆结束，主线程恢复");
+    }
 
     // 收尾限时兜底的两个线程必须**启动期**创建（收尾期新建线程会卡死在加载器锁
     // 死锁上，见 `prepare_exit_deadline` 文档）。运行期它们只阻塞在事件上。

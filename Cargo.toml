@@ -77,6 +77,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    # 停摆自动抓转储：MiniDumpWriteDump（dbghelp 静态导入；它首次调用时动态加载的
+    # dbgcore.dll 由 watchdog 在 spawn 期预热）。还要 Win32_System_Kernel（签名门控）。
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct2D",
